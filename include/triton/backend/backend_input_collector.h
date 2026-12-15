@@ -52,6 +52,21 @@ using cudaEvent_t = void*;
 //
 class BackendInputCollector {
  public:
+  // Optional caller-owned storage for the synchronous CPU fill preceding an
+  // asynchronous host-to-device copy. Each successful call must provide a
+  // disjoint range of pinned host memory (memory type id 0) that remains
+  // valid and unmodified until the copy completes on the collector's stream,
+  // including when input processing exits early. Returning nullptr from Acquire
+  // disabled this optimization and the collector directly requests a staging
+  // buffer from Triton's pinned host memory pool.
+  class PinnedInputStaging {
+   public:
+    virtual char* Acquire(size_t byte_size) = 0;
+
+   protected:
+    ~PinnedInputStaging() = default;
+  };
+
   // The caller can optionally provide 'event' for internal synchronization
   // instead of using 'stream'. The event is recorded in Finalize(), after
   // processing the input tensors. If 'host_policy_name' is provided, it must be
@@ -122,6 +137,10 @@ class BackendInputCollector {
   void ProcessTensor(
       const char* input_name, char* buffer, const size_t buffer_byte_size,
       const TRITONSERVER_MemoryType memory_type, const int64_t memory_type_id);
+  void ProcessTensor(
+      const char* input_name, char* buffer, const size_t buffer_byte_size,
+      const TRITONSERVER_MemoryType memory_type, const int64_t memory_type_id,
+      PinnedInputStaging* staging);
 
   // Process the batch input and return its shape. Returning error indicates
   // that the batch input can't be formed properly and the caller should abort
@@ -200,7 +219,7 @@ class BackendInputCollector {
   bool FlushPendingPinned(
       char* tensor_buffer, const size_t tensor_buffer_byte_size,
       const TRITONSERVER_MemoryType tensor_memory_type,
-      const int64_t tensor_memory_type_id);
+      const int64_t tensor_memory_type_id, PinnedInputStaging* staging);
   bool FlushPendingCopyKernel(
       char* tensor_buffer, const size_t tensor_buffer_byte_size,
       const TRITONSERVER_MemoryType tensor_memory_type,

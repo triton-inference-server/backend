@@ -45,6 +45,8 @@ namespace {
 std::atomic<size_t> gEventRecords{0};
 std::promise<void>* gReleaseOnRecord = nullptr;
 void* gPinnedPool = nullptr;
+size_t gPoolAllocations = 0;
+size_t gPoolFrees = 0;
 
 void
 Check(bool condition, const char* message)
@@ -176,6 +178,7 @@ TRITONBACKEND_MemoryManagerAllocate(
         TRITONSERVER_ERROR_UNSUPPORTED, "unexpected allocation");
   }
   *buffer = gPinnedPool;
+  ++gPoolAllocations;
   return nullptr;
 }
 
@@ -184,10 +187,71 @@ TRITONBACKEND_MemoryManagerFree(
     TRITONBACKEND_MemoryManager*, void*, const TRITONSERVER_MemoryType,
     const int64_t)
 {
+  ++gPoolFrees;
   return nullptr;
 }
 
 namespace {
+
+// The caller provides space for the small input. The collector must obtain
+// a separate buffer from Triton's pinned host memory pool for the large input.
+void
+UsesCallerOwnedInputStaging()
+{
+  using Collector = triton::backend::BackendInputCollector;
+  struct Staging final : Collector::PinnedInputStaging {
+    explicit Staging(char* data) : data_(data) {}
+    char* Acquire(size_t bytes) override
+    {
+      ++calls_;
+      return bytes == sizeof(uint16_t) ? data_ : nullptr;
+    }
+    char* data_;
+    size_t calls_{0};
+  };
+  const uint32_t large = 0x12345678;
+  const uint16_t small = 0xfedc;
+  Buffer pool(sizeof(large), true), retained(sizeof(small), true);
+  Buffer dst_large(sizeof(large)), dst_small(sizeof(small));
+  Staging staging(static_cast<char*>(retained.data_));
+  Stream stream;
+  Request request;
+  request.inputs_.emplace(
+      "large", Input{&large, sizeof(large), TRITONSERVER_MEMORY_CPU});
+  request.inputs_.emplace(
+      "small", Input{&small, sizeof(small), TRITONSERVER_MEMORY_CPU});
+  auto* input_request = reinterpret_cast<TRITONBACKEND_Request*>(&request);
+  std::vector<TRITONBACKEND_Response*> responses{
+      reinterpret_cast<TRITONBACKEND_Response*>(&request)};
+  gPinnedPool = pool.data_;
+  gPoolAllocations = gPoolFrees = 0;
+  {
+    Collector collector(
+        &input_request, 1, &responses, nullptr, true, stream.stream_);
+    collector.ProcessTensor(
+        "large", static_cast<char*>(dst_large.data_), sizeof(large),
+        TRITONSERVER_MEMORY_GPU, 0, &staging);
+    collector.ProcessTensor(
+        "small", static_cast<char*>(dst_small.data_), sizeof(small),
+        TRITONSERVER_MEMORY_GPU, 0, &staging);
+    Check(collector.Finalize(), "GPU input copies should require completion");
+    CheckCuda(cudaStreamSynchronize(stream.stream_));
+  }
+  gPinnedPool = nullptr;
+  Check(staging.calls_ == 2, "expected one staging request per input");
+  Check(
+      gPoolAllocations == 1 && gPoolFrees == 1,
+      "expected one allocation and one release from the pinned host memory pool");
+  uint32_t actual_large = 0;
+  uint16_t actual_small = 0;
+  CheckCuda(cudaMemcpy(
+      &actual_large, dst_large.data_, sizeof(large), cudaMemcpyDeviceToHost));
+  CheckCuda(cudaMemcpy(
+      &actual_small, dst_small.data_, sizeof(small), cudaMemcpyDeviceToHost));
+  Check(
+      actual_large == large && actual_small == small,
+      "staged input values changed");
+}
 
 // Independent input tensors must share one completion record, and that record
 // must cover their copies even when the event is reused for another request.
@@ -326,6 +390,7 @@ int
 main()
 {
   try {
+    UsesCallerOwnedInputStaging();
     CoalescesInputCompletion();
     CollectsHostInputsWithoutEvents();
     FinalizesDeferredCpuCopy(true);
