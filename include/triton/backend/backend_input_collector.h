@@ -56,9 +56,8 @@ class BackendInputCollector {
   // asynchronous host-to-device copy. Each successful call must provide a
   // disjoint range of pinned host memory (memory type id 0) that remains
   // valid and unmodified until the copy completes on the collector's stream,
-  // including when input processing exits early. Returning nullptr from Acquire
-  // disabled this optimization and the collector directly requests a staging
-  // buffer from Triton's pinned host memory pool.
+  // including when input processing exits early. Return nullptr to let the
+  // collector allocate staging memory for this range.
   class PinnedInputStaging {
    public:
     virtual char* Acquire(size_t byte_size) = 0;
