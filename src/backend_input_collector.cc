@@ -457,7 +457,8 @@ BackendInputCollector::SetInputTensor(
               (std::string("input '") + input_name + "' range of " +
                std::to_string(input.memory_desc_.byte_size_) +
                " bytes at offset " + std::to_string(tensor_buffer_offset) +
-               " exceeds buffer size " + std::to_string(tensor_buffer_byte_size))
+               " exceeds buffer size " +
+               std::to_string(tensor_buffer_byte_size))
                   .c_str()));
     }
     return cuda_copy;

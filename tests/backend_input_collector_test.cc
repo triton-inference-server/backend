@@ -241,7 +241,8 @@ UsesCallerOwnedInputStaging()
   Check(staging.calls_ == 2, "expected one staging request per input");
   Check(
       gPoolAllocations == 1 && gPoolFrees == 1,
-      "expected one allocation and one release from the pinned host memory pool");
+      "expected one allocation and one release from the pinned host memory "
+      "pool");
   uint32_t actual_large = 0;
   uint16_t actual_small = 0;
   CheckCuda(cudaMemcpy(
