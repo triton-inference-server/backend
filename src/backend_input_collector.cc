@@ -202,6 +202,17 @@ BackendInputCollector::ProcessTensor(
     const char* input_name, char* buffer, const size_t buffer_byte_size,
     const TRITONSERVER_MemoryType memory_type, const int64_t memory_type_id)
 {
+  ProcessTensor(
+      input_name, buffer, buffer_byte_size, memory_type, memory_type_id,
+      nullptr);
+}
+
+void
+BackendInputCollector::ProcessTensor(
+    const char* input_name, char* buffer, const size_t buffer_byte_size,
+    const TRITONSERVER_MemoryType memory_type, const int64_t memory_type_id,
+    PinnedInputStaging* staging)
+{
   // A value of CPU_PINNED indicates that pinned memory buffer is not
   // needed for this tensor. Any other value indicates that a pinned
   // memory buffer is needed when the target memory type matches
@@ -228,7 +239,7 @@ BackendInputCollector::ProcessTensor(
         (buffer_offset !=
          (pending_pinned_byte_size_ + pending_pinned_offset_))) {
       need_sync_ |= FlushPendingPinned(
-          buffer, buffer_byte_size, memory_type, memory_type_id);
+          buffer, buffer_byte_size, memory_type, memory_type_id, staging);
     }
     if ((pending_copy_kernel_buffer_byte_size_ > 0) &&
         (buffer_offset != (pending_copy_kernel_buffer_byte_size_ +
@@ -246,8 +257,8 @@ BackendInputCollector::ProcessTensor(
   }
 
   // Done with the tensor, flush any pending pinned copies.
-  need_sync_ |=
-      FlushPendingPinned(buffer, buffer_byte_size, memory_type, memory_type_id);
+  need_sync_ |= FlushPendingPinned(
+      buffer, buffer_byte_size, memory_type, memory_type_id, staging);
   need_sync_ |= FlushPendingCopyKernel(
       buffer, buffer_byte_size, memory_type, memory_type_id);
 }
@@ -434,20 +445,20 @@ BackendInputCollector::SetInputTensor(
 {
   bool cuda_copy = false;
 
-  if ((tensor_buffer_offset + input.memory_desc_.byte_size_) >
-      tensor_buffer_byte_size) {
+  if ((tensor_buffer_offset > tensor_buffer_byte_size) ||
+      (input.memory_desc_.byte_size_ >
+       tensor_buffer_byte_size - tensor_buffer_offset)) {
     for (size_t i = input.start_request_idx_; i <= input.end_request_idx_;
          ++i) {
       RESPOND_AND_SET_NULL_IF_ERROR(
           &(*responses_)[i],
           TRITONSERVER_ErrorNew(
               TRITONSERVER_ERROR_INVALID_ARG,
-              std::string(
-                  "unexpected total byte size " +
-                  std::to_string(
-                      tensor_buffer_offset + input.memory_desc_.byte_size_) +
-                  " for input '" + input_name + "', expecting " +
-                  std::to_string(tensor_buffer_byte_size))
+              (std::string("input '") + input_name + "' range of " +
+               std::to_string(input.memory_desc_.byte_size_) +
+               " bytes at offset " + std::to_string(tensor_buffer_offset) +
+               " exceeds buffer size " +
+               std::to_string(tensor_buffer_byte_size))
                   .c_str()));
     }
     return cuda_copy;
@@ -462,7 +473,9 @@ BackendInputCollector::SetInputTensor(
   // types this may not be ideal but that should be a very rare
   // situation.
   if ((use_pinned_memory_type != TRITONSERVER_MEMORY_CPU_PINNED) &&
-      (input.memory_desc_.memory_type_ == use_pinned_memory_type)) {
+      (input.memory_desc_.memory_type_ == use_pinned_memory_type) &&
+      ((input.memory_desc_.buffer_ != nullptr) ||
+       (input.memory_desc_.byte_size_ == 0))) {
     if (pending_pinned_byte_size_ == 0) {
       pending_pinned_offset_ = tensor_buffer_offset;
     }
@@ -538,20 +551,23 @@ bool
 BackendInputCollector::FlushPendingPinned(
     char* tensor_buffer, const size_t tensor_buffer_byte_size,
     const TRITONSERVER_MemoryType tensor_memory_type,
-    const int64_t tensor_memory_type_id)
+    const int64_t tensor_memory_type_id, PinnedInputStaging* staging)
 {
   bool cuda_copy = false;
 
-  // Will be copying from CPU->pinned->GPU or GPU->pinned->CPU
-
-  // Attempt to allocate a pinned buffer to use for staging the
-  // copy... if we fail to allocated the pinned buffer then we just
-  // directly go CPU->GPU or GPU->CPU.
+  // For host-to-device copies with a synchronous CPU fill, try the
+  // caller's staging buffer before allocating one for the collector.
   char* pinned_memory = nullptr;
   int64_t pinned_memory_type_id = 0;
   TRITONSERVER_MemoryType pinned_memory_type;
-  BackendMemory* backend_memory;
-  if (pending_pinned_byte_size_ > 0) {
+  BackendMemory* backend_memory = nullptr;
+  if ((pending_pinned_byte_size_ > 0) && (staging != nullptr) &&
+      !use_async_cpu_copy_ && !copy_on_stream_ &&
+      (tensor_memory_type == TRITONSERVER_MEMORY_GPU)) {
+    pinned_memory = staging->Acquire(pending_pinned_byte_size_);
+    pinned_memory_type = TRITONSERVER_MEMORY_CPU_PINNED;
+  }
+  if ((pending_pinned_byte_size_ > 0) && (pinned_memory == nullptr)) {
     TRITONSERVER_Error* err = BackendMemory::Create(
         memory_manager_,
         {BackendMemory::AllocationType::CPU_PINNED_POOL,
@@ -726,9 +742,9 @@ BackendInputCollector::FlushPendingPinned(
   pending_pinned_offset_ = 0;
   pending_pinned_input_buffers_.clear();
 
-  // Need to hold on to the allocated pinned buffer as there are still
-  // copies in flight. Will delete it in finalize.
-  if (pinned_memory != nullptr) {
+  // Keep collector-owned staging memory alive while copies are in flight.
+  // The caller owns any buffer supplied by Acquire.
+  if (backend_memory != nullptr) {
     in_use_memories_.emplace_back(backend_memory);
   }
 
